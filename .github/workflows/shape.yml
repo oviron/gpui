@@ -1,0 +1,26 @@
+name: shape
+on: [push]
+permissions: { contents: read }
+env: { CARGO_INCREMENTAL: '0' }
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy: { fail-fast: false, matrix: { cmd: ["fmt -p gpui_renderer_wgpu -- --check", "test --locked -p gpui_renderer_wgpu --lib", "clippy --locked -p gpui_renderer_wgpu --all-targets -- -D warnings"] } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers
+      - run: rustup toolchain install
+      - run: cargo ${{ matrix.cmd }}
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 3 }
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers
+      - run: rustup toolchain install
+      - run: |
+          H=$(git rev-parse HEAD~1)
+          git checkout -q $H~1 && cargo bench --locked -p gpui_renderer_wgpu --bench layout_line -- --save-baseline before
+          git checkout -q $H && cargo bench --locked -p gpui_renderer_wgpu --bench layout_line -- --baseline before
