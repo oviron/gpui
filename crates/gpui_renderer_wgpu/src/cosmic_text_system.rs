@@ -25,6 +25,9 @@ use swash::{
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// How much text is shaped before words unused since the last trim leave the shaped word cache.
+const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
+
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
 
 /// The desktop's preferred antialiasing, which [`TextRenderingMode::PlatformDefault`] resolves to.
@@ -77,6 +80,8 @@ struct CosmicTextSystemState {
     system_rendering_mode: SystemTextRenderingMode,
     font_system: FontSystem,
     scratch: ShapeBuffer,
+    /// Bytes of text shaped since `FontSystem::shape_run_cache` was last trimmed.
+    shaped_text_len: usize,
     swash_scale_context: ScaleContext,
     /// Reuse the image when rasterization immediately follows measurement.
     /// A clipped glyph may never be requested for rasterization.
@@ -191,7 +196,7 @@ struct FontMatchProperties {
 impl FontMatchProperties {
     fn attributes<'a>(&'a self, font_id: FontId, family_name: &'a str) -> Attrs<'a> {
         Attrs::new()
-            .metadata(font_id.0)
+            .metadata(span_metadata(font_id, false))
             .family(Family::Name(family_name))
             .stretch(self.stretch)
             .style(self.style)
@@ -244,6 +249,7 @@ impl CosmicTextSystem {
             system_rendering_mode: SystemTextRenderingMode::default(),
             font_system,
             scratch: ShapeBuffer::default(),
+            shaped_text_len: 0,
             swash_scale_context: ScaleContext::new(),
             pending_glyph_image: None,
             loaded_fonts: Vec::new(),
@@ -265,6 +271,7 @@ impl CosmicTextSystem {
             system_rendering_mode: SystemTextRenderingMode::default(),
             font_system,
             scratch: ShapeBuffer::default(),
+            shaped_text_len: 0,
             swash_scale_context: ScaleContext::new(),
             pending_glyph_image: None,
             loaded_fonts: Vec::new(),
@@ -595,6 +602,7 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        self.clear_shaped_words();
         let db = self.font_system.db_mut();
         for bytes in fonts {
             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
@@ -1236,6 +1244,13 @@ impl CosmicTextSystemState {
             offs = run_end;
         }
 
+        // Even a single partial span can split a word from the default attributes.
+        let has_partial_span = attrs_list
+            .spans_iter()
+            .next()
+            .is_some_and(|(range, _)| *range != (0..text.len()));
+        mark_right_to_left_spans(text, &mut attrs_list);
+
         let mut line = ShapeLine::new(
             &mut self.font_system,
             text,
@@ -1244,12 +1259,8 @@ impl CosmicTextSystemState {
             4,
         );
         let line_is_rtl = line.rtl;
-        // Even a single partial span can split a word from the default attributes.
-        if attrs_list
-            .spans_iter()
-            .next()
-            .is_some_and(|(range, _)| *range != (0..text.len()))
-        {
+        self.trim_shaped_words(text.len());
+        if has_partial_span {
             order_runs_in_rtl_words(&mut line);
         }
         let mut layout_lines = Vec::with_capacity(1);
@@ -1302,7 +1313,7 @@ impl CosmicTextSystemState {
 
         let mut runs: Vec<ShapedRun> = Vec::new();
         for glyph in &layout.glyphs {
-            let mut font_id = FontId(glyph.metadata);
+            let mut font_id = span_font_id(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
             if loaded_font.font.id() != glyph.font_id
                 || (loaded_font.weight_axis.is_some() && loaded_font.weight != glyph.font_weight)
@@ -1366,6 +1377,21 @@ impl CosmicTextSystemState {
         }
     }
 
+    fn trim_shaped_words(&mut self, text_len: usize) {
+        self.shaped_text_len += text_len;
+        if text_len > SHAPED_TEXT_BEFORE_TRIM {
+            self.clear_shaped_words();
+        } else if self.shaped_text_len > SHAPED_TEXT_BEFORE_TRIM {
+            self.font_system.shape_run_cache.trim(0);
+            self.shaped_text_len = 0;
+        }
+    }
+
+    fn clear_shaped_words(&mut self) {
+        self.font_system.shape_run_cache = Default::default();
+        self.shaped_text_len = 0;
+    }
+
     fn missing_glyphs(
         &self,
         text: &str,
@@ -1379,6 +1405,50 @@ impl CosmicTextSystemState {
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
         self.loaded_font(font_id).face_info.fallback_class()
+    }
+}
+
+fn span_metadata(font_id: FontId, right_to_left: bool) -> usize {
+    font_id.0 << 1 | usize::from(right_to_left)
+}
+
+fn span_font_id(metadata: usize) -> FontId {
+    FontId(metadata >> 1)
+}
+
+/// Records the direction of right-to-left text in its attributes. The shaped word cache of
+/// cosmic-text is keyed by text and attributes but not by direction, while mirrored characters
+/// such as brackets have different glyphs in each.
+fn mark_right_to_left_spans(text: &str, attrs_list: &mut AttrsList) {
+    use unicode_bidi::BidiClass::{AL, R, RLE, RLI, RLO};
+
+    if text.is_ascii()
+        || !text
+            .chars()
+            .any(|ch| matches!(unicode_bidi::bidi_class(ch), R | AL | RLE | RLI | RLO))
+    {
+        return;
+    }
+
+    let levels = unicode_bidi::BidiInfo::new(text, None).levels;
+    let mut marked = Vec::new();
+    let mut start = 0;
+    for run in levels.chunk_by(|a, b| a.is_rtl() == b.is_rtl()) {
+        let end = start + run.len();
+        if run[0].is_rtl() {
+            for (span, attrs) in attrs_list.spans_iter() {
+                let range = span.start.max(start)..span.end.min(end);
+                if !range.is_empty() {
+                    let mut attrs = attrs.clone();
+                    attrs.metadata = span_metadata(span_font_id(attrs.metadata), true);
+                    marked.push((range, attrs));
+                }
+            }
+        }
+        start = end;
+    }
+    for (range, attrs) in marked {
+        attrs_list.add_span(range, &attrs.as_attrs());
     }
 }
 
@@ -1815,6 +1885,8 @@ mod tests {
     const IBM_PLEX: &[u8] =
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
     const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+    const NOTO_HEBREW: &[u8] =
+        include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
 
     #[test]
     fn generic_monospace_uses_an_available_monospace_family() -> Result<()> {
@@ -2174,6 +2246,73 @@ mod tests {
             assert_eq!(cluster.len(), 2);
             assert!(cluster[0].position.y > cluster[1].position.y, "{cluster:?}");
         }
+        Ok(())
+    }
+
+    fn hebrew_text_system() -> Result<(CosmicTextSystem, FontId)> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+        let font_id = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Hebrew".into()])),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        Ok((text_system, font_id))
+    }
+
+    #[test]
+    fn shaped_words_are_reused_only_in_the_same_direction() -> Result<()> {
+        let (warm, font_id) = hebrew_text_system()?;
+        let layout_line = |text_system: &CosmicTextSystem, text: &str| {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            text_system.layout_line(text, gpui::px(16.), &runs)
+        };
+        for text in [
+            "(a) (b) [a] <a>",
+            "(\u{05d0}) (\u{05d1}) [\u{05d0}] <\u{05d0}>",
+            "a (b) \u{05d0} (\u{05d1}) ( a (\u{05d0} b) (",
+            "\u{05d0} (\u{05d1}) a (b) ) 12 (",
+            "\u{202e}(a) b\u{202c} (a) b",
+            "(a) (b) [a] <a>",
+        ] {
+            let (cold, _) = hebrew_text_system()?;
+            let expected = format!("{:?}", layout_line(&cold, text));
+            for _ in 0..2 {
+                let layout = layout_line(&warm, text);
+                assert_eq!(format!("{layout:?}"), expected, "{text:?}");
+            }
+        }
+
+        let bracket = |text: &str| {
+            let layout = layout_line(&warm, text);
+            let index = text.find('(').unwrap();
+            let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            glyphs.find(|glyph| glyph.index == index).unwrap().id
+        };
+        assert_ne!(bracket("a ( b"), bracket("\u{05d0} ( \u{05d1}"));
+        Ok(())
+    }
+
+    #[test]
+    fn shaped_words_are_trimmed_and_follow_font_changes() -> Result<()> {
+        let text_system = text_system()?;
+        for line in 0..4_000 {
+            layout_text(&text_system, &format!("line {line} of the text"))?;
+            assert!(text_system.0.read().shaped_text_len <= SHAPED_TEXT_BEFORE_TRIM);
+        }
+        layout_text(&text_system, &"word ".repeat(SHAPED_TEXT_BEFORE_TRIM))?;
+        assert_eq!(text_system.0.read().shaped_text_len, 0);
+
+        let has_missing_glyph = || -> Result<bool> {
+            let layout = layout_text(&text_system, "\u{05d0}\u{05d1}")?;
+            let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            Ok(glyphs.any(|glyph| glyph.id == GlyphId(0)))
+        };
+        assert!(has_missing_glyph()?);
+        text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+        assert!(!has_missing_glyph()?);
         Ok(())
     }
 
